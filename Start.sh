@@ -49,6 +49,7 @@ echo "while you use the Agentaus app, and press Ctrl+C to stop it."
 echo
 echo "Advanced options can be passed when starting this script, for"
 echo "example:  ./Start.sh --port 43128 --state-dir /home/you/companion-backups"
+echo "Example with live web search:  ./Start.sh --allow-search --search-url \"http://127.0.0.1:8888/search?format=json\""
 echo
 
 printf "%s" "Enter the website origin that may use this companion."

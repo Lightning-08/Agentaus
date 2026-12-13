@@ -21,9 +21,15 @@
  *                                        beforeExists, beforeSize, afterSize,
  *                                        createdAt}]}
  *   POST /v1/undo  {rootId, backupId}  -> {ok:true}
+ *   GET  /v1/search?q=<query>          -> {query, results:[{title,url,snippet}],
+ *                                        truncated, skippedCount}
+ *
+ * The /v1/search endpoint is an optional web-search proxy spoken by the
+ * terminal client and IDE tools only.  The website's own Web search
+ * toggle is a separate cloud feature; it is unchanged by this companion.
  *
  * Errors are JSON objects of the form {error:{message, code}} with status
- * 400/401/403/404/409/413/500.  The browser maps the status to
+ * 400/401/403/404/409/413/500/502/504.  The browser maps the status to
  * NotAllowedError/NotFoundError/InvalidStateError, so the status codes and
  * messages matter.  Writes keep previous bytes in local backups and every
  * Undo first keeps a recovery backup.
@@ -31,7 +37,7 @@
  * Node.js 22 or newer is required on the PC that runs the companion.
  */
 
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
@@ -50,11 +56,19 @@ const ALLOWED_ENDPOINTS = new Set([
   '/v1/read',
   '/v1/write',
   '/v1/backups',
-  '/v1/undo'
+  '/v1/undo',
+  '/v1/search'
 ]);
 const MAX_LIST_ENTRIES = 200;
 const MAX_BACKUP_RECORDS = 100;
 const MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024;
+const SEARCH_TIMEOUT_MS = 15000;
+const MAX_SEARCH_RESULTS = 10;
+const MAX_SEARCH_PAYLOAD_BYTES = 65536;
+const MAX_SEARCH_BODY_BYTES = 262144;
+const MAX_SEARCH_QUERY_LENGTH = 4096;
+const SNIPPET_MAX_CHARS = 2000;
+const TITLE_MAX_CHARS = 500;
 const PACKAGE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const WINDOWS_PROTECTED = [
@@ -520,6 +534,184 @@ async function readJsonBody(req) {
 }
 
 /* ------------------------------------------------------------------ *
+ * Outbound web search                                                *
+ * ------------------------------------------------------------------ */
+
+/* --search-url is the only admin-supplied URL in the whole companion and
+ * it must be fail-fast at startup.  Accept only http/https URLs without
+ * credentials or a hash fragment; a path and a query string are allowed
+ * (SearXNG is configured with --search-url ".../search?format=json"). */
+function validateSearchUrl(value) {
+  if (typeof value !== 'string' || value === '') return '';
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+  if (!parsed.hostname) return '';
+  if (parsed.username !== '' || parsed.password !== '') return '';
+  if (parsed.hash !== '') return '';
+  return parsed.toString();
+}
+
+/* The only user-controlled input is the query: validated (string, non-empty,
+ * <= 4096 chars) and percent-encoded by URLSearchParams.  It is a value, never
+ * a host, path or header, and it is sent only to the configured search URL. */
+function validateSearchQuery(value) {
+  if (typeof value !== 'string' || value === '' || Array.from(value).length > MAX_SEARCH_QUERY_LENGTH) {
+    throw fail(400, 'Invalid search query.', 'BadRequestError');
+  }
+}
+
+function cleanSearchText(value, cap) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  /* Count code points, not UTF-16 code units, so the per-item caps keep their
+   * byte meaning: a 2000-char snippet is at most 2000 four-byte characters. */
+  const chars = Array.from(text);
+  return chars.length > cap ? chars.slice(0, cap).join('') : text;
+}
+
+/* Map one backend item onto the companion shape.  Every alias is read as a
+ * string; the URL must be an http(s) URL or the whole item is dropped. */
+function normaliseSearchItem(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const url = typeof raw.url === 'string'
+    ? raw.url
+    : typeof raw.link === 'string'
+      ? raw.link
+      : typeof raw.href === 'string'
+        ? raw.href
+        : '';
+  if (!/^https?:\/\//.test(url)) return null;
+  const title = typeof raw.title === 'string' ? raw.title : typeof raw.name === 'string' ? raw.name : '';
+  const snippet = typeof raw.content === 'string'
+    ? raw.content
+    : typeof raw.snippet === 'string'
+      ? raw.snippet
+      : typeof raw.description === 'string'
+        ? raw.description
+        : typeof raw.text === 'string'
+          ? raw.text
+          : '';
+  return {
+    title: cleanSearchText(title, TITLE_MAX_CHARS),
+    url: cleanSearchText(url, 2048),
+    snippet: cleanSearchText(snippet, SNIPPET_MAX_CHARS)
+  };
+}
+
+/* Accept a top-level JSON array or {results:[...]}.  Anything else means the
+ * configured backend does not speak the documented contract -> 502. */
+function normaliseSearchItems(parsed) {
+  const rows = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' && Array.isArray(parsed.results) ? parsed.results : null;
+  if (rows === null) throw fail(502, 'The search backend returned an unrecognised response.', 'BadGatewayError');
+  const items = [];
+  for (const row of rows) {
+    const item = normaliseSearchItem(row);
+    if (item === null) continue;
+    items.push(item);
+  }
+  return { items, total: items.length };
+}
+
+/* Outbound HTTP mirroring the client's requestFrom (client.js): a 256 KiB
+ * drain-and-discard body cap, a timeout that destroys the request, and a
+ * settle-once guard so a race between a late response and the timer cannot
+ * double-settle.  refusals, non-2xx, oversized and undecodable bodies are
+ * 502 BadGatewayError; an elapsed timer is 504 GatewayTimeoutError. */
+function fetchSearch(searchUrl, query, timeoutMs) {
+  const url = new URL(searchUrl);
+  url.searchParams.set('q', query); /* the configured URL may already carry params */
+  return new Promise((resolve, reject) => {
+    /* Settle exactly once: a backend reset racing a completed response must not
+     * surface as a second rejection after the caller has moved on. */
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timeoutError = () => fail(504, 'The search backend did not answer within ' + timeoutMs + ' ms.', 'GatewayTimeoutError');
+    const req = request(url, { method: 'GET', agent: false }, (res) => {
+      const chunks = [];
+      let total = 0;
+      let tooLarge = false;
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        if (tooLarge) return; /* drain and discard the rest */
+        total += chunk.length;
+        if (total > MAX_SEARCH_BODY_BYTES) {
+          tooLarge = true;
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        if (tooLarge) {
+          finish(reject, fail(502, 'The search backend response is too large.', 'BadGatewayError'));
+          return;
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          finish(reject, fail(502, 'The search backend did not answer successfully.', 'BadGatewayError'));
+          return;
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(chunks.join(''));
+        } catch {
+          finish(reject, fail(502, 'The search backend did not return JSON.', 'BadGatewayError'));
+          return;
+        }
+        finish(resolve, parsed);
+      });
+    });
+    req.on('error', (requestError) => {
+      const message = String((requestError && requestError.message) || 'The search backend could not be reached.');
+      finish(reject, fail(502, message, 'BadGatewayError'));
+    });
+    const timer = setTimeout(() => {
+      const error = timeoutError();
+      try {
+        req.destroy(error);
+      } catch {
+        try {
+          req.destroy();
+        } catch {
+          /* already destroyed */
+        }
+      }
+      finish(reject, error);
+    }, timeoutMs);
+    req.end();
+  });
+}
+
+/* Keep results while the final JSON payload fits the 65 536-byte budget and
+ * never hand out more than 10.  Per-item caps guarantee a single item always
+ * fits, so the response carries between 1 and 10 results; truncated and
+ * skippedCount report both the byte cut and a >10 hit list. */
+function capSearchPayload(query, items) {
+  const results = [];
+  let truncated = false;
+  let skippedCount = 0;
+  const sizeOf = (next) => Buffer.byteLength(JSON.stringify({ query, results: next, truncated: false, skippedCount }), 'utf8');
+  for (const item of items) {
+    const next = results.concat(item);
+    if (results.length >= MAX_SEARCH_RESULTS || sizeOf(next) > MAX_SEARCH_PAYLOAD_BYTES) {
+      truncated = true;
+      skippedCount++;
+      continue;
+    }
+    results.push(item);
+  }
+  return { query, results, truncated, skippedCount };
+}
+
+/* ------------------------------------------------------------------ *
  * Static website                                                     *
  * ------------------------------------------------------------------ */
 
@@ -809,6 +1001,19 @@ async function handle(app, req, res) {
     return;
   }
 
+  if (pathname === '/v1/search') {
+    if (method !== 'GET') throw fail(404, 'Not found.', 'NotFoundError');
+    const q = parsed.searchParams.get('q');
+    validateSearchQuery(q === null ? '' : q);
+    if (!app.allowSearch) {
+      throw fail(403, 'Web search is not enabled for this companion run. Start it with --allow-search and --search-url.', 'NotAllowedError');
+    }
+    const parsedBody = await fetchSearch(app.searchUrl, q, app.searchTimeoutMs);
+    const { items } = normaliseSearchItems(parsedBody);
+    send(app, req, res, 200, capSearchPayload(q, items));
+    return;
+  }
+
   throw fail(404, 'Not found.', 'NotFoundError');
 }
 
@@ -833,7 +1038,10 @@ function createCompanionApp(options = {}) {
       : path.join(os.tmpdir(), 'agentaus-pc-companion'),
     token: isValidToken(options.token) ? options.token : randomHex(24),
     port: Number.isInteger(options.port) ? options.port : 0,
-    boundPort: 0
+    boundPort: 0,
+    allowSearch: Boolean(options.allowSearch),
+    searchTimeoutMs: Number.isInteger(options.searchTimeoutMs) && options.searchTimeoutMs > 0 ? options.searchTimeoutMs : SEARCH_TIMEOUT_MS,
+    searchUrl: validateSearchUrl(options.searchUrl)
   };
   const specs = Array.isArray(options.roots) ? options.roots : [];
   for (const spec of specs) {
@@ -842,6 +1050,9 @@ function createCompanionApp(options = {}) {
   }
   if (app.roots.length === 0) {
     throw new Error('At least one approved folder is required. Use --root to approve a folder, or run "node server.mjs --help".');
+  }
+  if (app.allowSearch && app.searchUrl === '') {
+    throw new Error('--allow-search requires --search-url. For example: --search-url "http://127.0.0.1:8888/search?format=json"');
   }
   return { app };
 }
@@ -860,6 +1071,9 @@ function helpText() {
     '  --port <port>      Local port to listen on. Default: ' + DEFAULT_PORT + '.',
     '  --state-dir <dir>   Directory for local backups. Default: a private folder in the',
     '                    system temp directory for this user.',
+    '  --allow-search     Enable live web search through the configured search URL.',
+    '  --search-url <url> Search backend that accepts a q parameter and returns JSON',
+    '                    (for example a keyless SearXNG instance). Required with --allow-search.',
     '  --help             Show this help text.',
     '',
     'Example:',
@@ -910,7 +1124,7 @@ function startCompanion(options = {}) {
 }
 
 function parseArgv(argv) {
-  const opts = { roots: [], origins: [], port: undefined, stateDir: '' };
+  const opts = { roots: [], origins: [], port: undefined, stateDir: '', allowSearch: false, searchUrl: '' };
   for (let i = 2; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
@@ -953,6 +1167,19 @@ function parseArgv(argv) {
       i++;
       continue;
     }
+    if (arg === '--allow-search') {
+      opts.allowSearch = true;
+      continue;
+    }
+    if (arg === '--search-url') {
+      const value = argv[i + 1];
+      if (typeof value !== 'string' || value === '') {
+        throw new Error('--search-url expects a search backend URL. For example: --search-url "http://127.0.0.1:8888/search?format=json"');
+      }
+      opts.searchUrl = value;
+      i++;
+      continue;
+    }
     throw new Error('Unknown option: ' + arg);
   }
   return opts;
@@ -968,7 +1195,9 @@ function main(argv) {
     roots: opts.roots,
     origins: opts.origins,
     port: opts.port === undefined ? DEFAULT_PORT : opts.port,
-    stateDir: opts.stateDir
+    stateDir: opts.stateDir,
+    allowSearch: opts.allowSearch,
+    searchUrl: opts.searchUrl
   };
   const { app } = createCompanionApp(args);
   const server = createServer(makeHandler(app));
@@ -995,6 +1224,11 @@ function main(argv) {
     if (app.origins.length) {
       console.log('  Approved website origin(s): ' + app.origins.join(', '));
     }
+    if (app.allowSearch) {
+      console.log('  Web search: enabled (--search-url ' + app.searchUrl + ')');
+    } else {
+      console.log('  Web search: disabled (start with --allow-search and --search-url)');
+    }
     console.log('  Backups   : ' + app.stateDir);
     console.log('');
     console.log('A new pairing token is generated for this run:');
@@ -1017,7 +1251,9 @@ export {
   decodeBase64,
   isValidToken,
   DEFAULT_PORT,
-  MAX_FILE_BYTES
+  MAX_FILE_BYTES,
+  capSearchPayload,
+  MAX_SEARCH_PAYLOAD_BYTES
 };
 
 /* Run directly?  `node server.mjs --origin ... --root ...` starts the

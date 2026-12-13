@@ -18,8 +18,11 @@ import {
   pathParts,
   normalizedOrigin,
   isValidToken,
-  MAX_FILE_BYTES
+  MAX_FILE_BYTES,
+  capSearchPayload,
+  MAX_SEARCH_PAYLOAD_BYTES
 } from './server.mjs';
+import { createServer } from 'node:http';
 
 const MAX_ENCODED_BYTES = Math.ceil(MAX_FILE_BYTES / 3) * 4;
 const sha256Hex = (data) => crypto.createHash('sha256').update(data).digest('hex');
@@ -61,6 +64,52 @@ async function raw(endpoint, { method = 'GET', token = companion.token, origin =
   let data = text;
   try { data = JSON.parse(text); } catch { /* non-JSON body (static file or 204) */ }
   return { status: res.status, data, headers: res.headers };
+}
+
+/* A real search backend stub on an ephemeral port, exercising the companion's
+ * outbound path with no mocks.  Returns {url, close}; the handler decides the
+ * response per request (content type, status, body, optional delay). */
+function startSearchStub(handler) {
+  const server = createServer((req, res) => {
+    try {
+      handler(req, res);
+    } catch (error) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      }
+      res.end(JSON.stringify({ error: { message: String((error && error.message) || error), code: '' } }));
+    }
+  });
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      resolve({
+        url: 'http://127.0.0.1:' + port + '/search?format=json',
+        close: () => {
+          try { server.close(); } catch { /* already closing */ }
+        }
+      });
+    });
+  });
+}
+
+function searchJson(items) { return JSON.stringify({ results: items }); }
+function searxngItems() {
+  return [
+    { title: 'One', url: 'https://one.example.com/p', content: 'First result.' },
+    { title: 'Two', url: 'http://two.example.com/p', content: 'Second result.' }
+  ];
+}
+
+/* Builds the reviewer's exact-boundary input in stages, optionally appending a
+ * tunable final item.  Each stage is capped well before it could trip the byte
+ * budget. */
+function boundaryItems({ includeLast = true, lastSnippet = 'x' } = {}) {
+  const full = () => ({ title: 't', url: 'https://x.example.com/', content: '\u{1F600}'.repeat(1802) });
+  const items = Array.from({ length: 9 }, full);
+  if (includeLast) items.push({ title: 't', url: 'https://x.example.com/', content: lastSnippet });
+  return items;
 }
 
 function writeRaw(rootId, relPath, bytes, expectedSha) {
@@ -326,4 +375,247 @@ test('serves the local website and answers unknown endpoints with 404', async ()
   assert.equal((await raw('/v1/nope')).status, 404);
   const health = await raw('/v1/health');
   assert.equal(health.status, 200);
+});
+
+test('createCompanionApp requires a search URL with allowSearch', () => {
+  assert.throws(() => createCompanionApp({ roots, stateDir, allowSearch: true }), /--allow-search requires --search-url/);
+});
+
+test('web search is refused with 403 when not enabled', async () => {
+  const r = await raw('/v1/search?q=anything');
+  assert.equal(r.status, 403);
+  assert.equal(r.data.error.code, 'NotAllowedError');
+});
+
+test('search round-trips through a real backend stub', async () => {
+  let stub = null;
+  let searchCompanion = null;
+  try {
+    stub = await startSearchStub((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(searchJson(searxngItems()));
+    });
+    searchCompanion = await startCompanion({ roots, stateDir, port: 0, allowSearch: true, searchUrl: stub.url });
+
+    const res = await fetch(searchCompanion.url + '/v1/search?q=' + encodeURIComponent('the weather'), {
+      headers: { Authorization: 'Bearer ' + searchCompanion.token }
+    });
+    const data = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(data.query, 'the weather');
+    assert.equal(data.results.length, 2);
+    for (const item of data.results) {
+      assert.equal(typeof item.title, 'string');
+      assert.equal(typeof item.url, 'string');
+      assert.equal(typeof item.snippet, 'string');
+      assert.match(item.url, /^https?:\/\//);
+    }
+    assert.equal(data.truncated, false);
+    assert.equal(data.skippedCount, 0);
+  } finally {
+    if (searchCompanion) searchCompanion.close();
+    if (stub) stub.close();
+  }
+});
+
+test('search results are capped at 10 with skippedCount', async () => {
+  let stub = null;
+  let searchCompanion = null;
+  try {
+    const many = Array.from({ length: 12 }, (_, i) => ({ title: 'Result ' + i, url: 'https://many.example.com/' + i, content: 'Body ' + i }));
+    stub = await startSearchStub((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(searchJson(many));
+    });
+    searchCompanion = await startCompanion({ roots, stateDir, port: 0, allowSearch: true, searchUrl: stub.url });
+
+    const res = await fetch(searchCompanion.url + '/v1/search?q=cap', {
+      headers: { Authorization: 'Bearer ' + searchCompanion.token }
+    });
+    const data = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(data.results.length, 10);
+    assert.equal(data.truncated, true);
+    assert.equal(data.skippedCount, 2);
+  } finally {
+    if (searchCompanion) searchCompanion.close();
+    if (stub) stub.close();
+  }
+});
+
+test('search payloads are byte-capped with multi-byte snippets', async () => {
+  let stub = null;
+  let searchCompanion = null;
+  try {
+    /* Four-byte code points: 2000 of them are ~8 KiB of UTF-8 per item, so ten
+     * items blow well past the 65 536-byte budget and the truncation binds. */
+    const fat = Array.from({ length: 10 }, (_, i) => ({ title: 'Fat ' + i, url: 'https://fat.example.com/' + i, content: '\u{20000}'.repeat(2000) }));
+    stub = await startSearchStub((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(searchJson(fat));
+    });
+    searchCompanion = await startCompanion({ roots, stateDir, port: 0, allowSearch: true, searchUrl: stub.url });
+
+    const res = await fetch(searchCompanion.url + '/v1/search?q=bytes', {
+      headers: { Authorization: 'Bearer ' + searchCompanion.token }
+    });
+    const data = await res.json();
+    assert.equal(res.status, 200);
+    assert(data.results.length < 10, 'multi-byte snippets must trip the byte cap before 10 results');
+    assert(data.results.length > 0, 'the first result must always fit');
+    assert.equal(data.truncated, true);
+    assert(data.skippedCount > 0);
+  } finally {
+    if (searchCompanion) searchCompanion.close();
+    if (stub) stub.close();
+  }
+});
+
+test('search never ships a payload over the byte budget', async () => {
+  /* Regression: the size guard used to measure `truncated: true` (4 chars) but
+   * the shipped shape has `false` (5 chars), so nine full items plus a tenth
+   * could be accepted at exactly 65 537 bytes.  A query of 25 chars reproduced
+   * it deterministically. */
+  const payload = capSearchPayload('x'.repeat(25), boundaryItems());
+  const sent = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  assert(sent <= MAX_SEARCH_PAYLOAD_BYTES, 'payload must fit the byte budget, got ' + sent + ' bytes');
+});
+
+test('search rejects a missing or oversized query', async () => {
+  assert.equal((await raw('/v1/search')).status, 400);
+  assert.equal((await raw('/v1/search?q=')).status, 400);
+  assert.equal((await raw('/v1/search?q=' + 'x'.repeat(4097))).status, 400);
+});
+
+test('search maps backend failures to 502 and timeouts to 504', async () => {
+  let stub = null;
+  let searchCompanion = null;
+  try {
+    stub = await startSearchStub((req, res) => {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end('{"error":"boom"}');
+    });
+    searchCompanion = await startCompanion({ roots, stateDir, port: 0, allowSearch: true, searchUrl: stub.url });
+
+    const bad = await fetch(searchCompanion.url + '/v1/search?q=x', {
+      headers: { Authorization: 'Bearer ' + searchCompanion.token }
+    });
+    const badData = await bad.json();
+    assert.equal(bad.status, 502);
+    assert.equal(badData.error.code, 'BadGatewayError');
+  } finally {
+    if (searchCompanion) searchCompanion.close();
+    if (stub) stub.close();
+  }
+});
+
+test('search refuses a non-JSON backend response', async () => {
+  let stub = null;
+  let searchCompanion = null;
+  try {
+    stub = await startSearchStub((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><body>not json</body></html>');
+    });
+    searchCompanion = await startCompanion({ roots, stateDir, port: 0, allowSearch: true, searchUrl: stub.url });
+
+    const bad = await fetch(searchCompanion.url + '/v1/search?q=x', {
+      headers: { Authorization: 'Bearer ' + searchCompanion.token }
+    });
+    const badData = await bad.json();
+    assert.equal(bad.status, 502);
+    assert.equal(badData.error.code, 'BadGatewayError');
+  } finally {
+    if (searchCompanion) searchCompanion.close();
+    if (stub) stub.close();
+  }
+});
+
+test('search times out instead of hanging when the backend sleeps', async () => {
+  let stub = null;
+  let searchCompanion = null;
+  try {
+    stub = await startSearchStub((req, res) => {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(searchJson(searxngItems()));
+      }, 500);
+    });
+    searchCompanion = await startCompanion({ roots, stateDir, port: 0, allowSearch: true, searchUrl: stub.url, searchTimeoutMs: 100 });
+
+    const start = Date.now();
+    const bad = await fetch(searchCompanion.url + '/v1/search?q=x', {
+      headers: { Authorization: 'Bearer ' + searchCompanion.token }
+    });
+    const badData = await bad.json();
+    assert.equal(bad.status, 504);
+    assert.equal(badData.error.code, 'GatewayTimeoutError');
+    assert(Date.now() - start < 450, 'the 100 ms timeout must fire before the 500 ms response');
+  } finally {
+    if (searchCompanion) searchCompanion.close();
+    if (stub) stub.close();
+  }
+});
+
+test('search maps a connection-refused backend to 502', async () => {
+  let searchCompanion = null;
+  try {
+    /* Point at an ephemeral port with no listener: the outbound connect is refused. */
+    searchCompanion = await startCompanion({ roots, stateDir, port: 0, allowSearch: true, searchUrl: 'http://127.0.0.1:1/search?format=json' });
+
+    const bad = await fetch(searchCompanion.url + '/v1/search?q=x', {
+      headers: { Authorization: 'Bearer ' + searchCompanion.token }
+    });
+    const badData = await bad.json();
+    assert.equal(bad.status, 502);
+    assert.equal(badData.error.code, 'BadGatewayError');
+  } finally {
+    if (searchCompanion) searchCompanion.close();
+  }
+});
+
+test('search maps an oversized backend body to 502', async () => {
+  let stub = null;
+  let searchCompanion = null;
+  try {
+    stub = await startSearchStub((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end('{"results":[{"title":"x","url":"https://example.com/","content":"' + 'x'.repeat(262144) + '"}]}');
+    });
+    searchCompanion = await startCompanion({ roots, stateDir, port: 0, allowSearch: true, searchUrl: stub.url });
+
+    const bad = await fetch(searchCompanion.url + '/v1/search?q=x', {
+      headers: { Authorization: 'Bearer ' + searchCompanion.token }
+    });
+    const badData = await bad.json();
+    assert.equal(bad.status, 502);
+    assert.equal(badData.error.code, 'BadGatewayError');
+    assert.match(badData.error.message, /too large/);
+  } finally {
+    if (searchCompanion) searchCompanion.close();
+    if (stub) stub.close();
+  }
+});
+
+test('search maps an unrecognised backend response shape to 502', async () => {
+  let stub = null;
+  let searchCompanion = null;
+  try {
+    stub = await startSearchStub((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end('{"notResults":42}');
+    });
+    searchCompanion = await startCompanion({ roots, stateDir, port: 0, allowSearch: true, searchUrl: stub.url });
+
+    const bad = await fetch(searchCompanion.url + '/v1/search?q=x', {
+      headers: { Authorization: 'Bearer ' + searchCompanion.token }
+    });
+    const badData = await bad.json();
+    assert.equal(bad.status, 502);
+    assert.equal(badData.error.code, 'BadGatewayError');
+    assert.match(badData.error.message, /unrecognised response/);
+  } finally {
+    if (searchCompanion) searchCompanion.close();
+    if (stub) stub.close();
+  }
 });

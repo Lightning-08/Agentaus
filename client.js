@@ -13,7 +13,8 @@
  * and this client maps:
  *
  *     400 -> BadRequestError   401/403 -> NotAllowedError   404 -> NotFoundError
- *     409 -> InvalidStateError 413 -> FileTooLargeError     other -> CompanionError
+ *     409 -> InvalidStateError 413 -> FileTooLargeError     502 -> BadGatewayError
+ *     504 -> GatewayTimeoutError  other -> CompanionError
  *
  * Usage (node --check client.js validates this file):
  *
@@ -24,6 +25,7 @@
  *   node client.js --url http://127.0.0.1:43127/ --token <token> write <rootId> <path> --file <local-file> [--expect <sha256>]
  *   node client.js --url http://127.0.0.1:43127/ --token <token> backups <rootId>
  *   node client.js --url http://127.0.0.1:43127/ --token <token> undo <rootId> <backupId>
+ *   node client.js --url http://127.0.0.1:43127/ --token <token> search <query>
  */
 
 const nodeHttp = require('node:http');
@@ -45,6 +47,8 @@ class NotAllowedError extends CompanionError {}
 class NotFoundError extends CompanionError {}
 class InvalidStateError extends CompanionError {}
 class FileTooLargeError extends CompanionError {}
+class BadGatewayError extends CompanionError {}
+class GatewayTimeoutError extends CompanionError {}
 
 const ERROR_TYPES = {
   400: BadRequestError,
@@ -52,7 +56,9 @@ const ERROR_TYPES = {
   403: NotAllowedError,
   404: NotFoundError,
   409: InvalidStateError,
-  413: FileTooLargeError
+  413: FileTooLargeError,
+  502: BadGatewayError,
+  504: GatewayTimeoutError
 };
 
 function isValidToken(value) {
@@ -89,6 +95,12 @@ function validateRootId(value) {
 function validateBackupId(value) {
   if (typeof value !== 'string' || !/^[a-f0-9]{32}$/.test(value)) {
     throw new BadRequestError('Invalid backup identifier.', 400, 'BadRequestError');
+  }
+}
+
+function validateSearchQuery(value) {
+  if (typeof value !== 'string' || value === '' || Array.from(value).length > 4096) {
+    throw new BadRequestError('Invalid search query.', 400, 'BadRequestError');
   }
 }
 
@@ -200,6 +212,10 @@ function createClient(options = {}) {
       validateRootId(rootId);
       validateBackupId(backupId);
       return requestFrom(client, 'POST', '/v1/undo', { json: { rootId, backupId } });
+    },
+    search: (query) => {
+      validateSearchQuery(query);
+      return requestFrom(client, 'GET', '/v1/search', { query: { q: query } });
     }
   };
 }
@@ -222,6 +238,7 @@ function usage() {
     '  write <rootId> <path> --file <local>  [--expect <sha256>]',
     '  backups <rootId>',
     '  undo <rootId> <backupId>',
+    '  search <query>            Live web search through the companion.',
     '',
     'Errors are printed as JSON: {"error":{"message":"...","code":"..."}}'
   ].join('\n');
@@ -294,6 +311,9 @@ async function run(argv) {
     case 'undo':
       result = await client.undo(rest[0], rest[1]);
       break;
+    case 'search':
+      result = await client.search(rest.join(' '));
+      break;
     default:
       throw new CompanionError('Unknown command: ' + opts.command, 0, 'UsageError');
   }
@@ -308,6 +328,8 @@ module.exports = {
   NotFoundError,
   InvalidStateError,
   FileTooLargeError,
+  BadGatewayError,
+  GatewayTimeoutError,
   isValidToken,
   DEFAULT_URL
 };

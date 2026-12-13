@@ -17,6 +17,8 @@ Keep `server.mjs`, the launcher and `Agentaus.html` together in one folder.
 | `server.mjs` | The local companion service (Node.js; no npm install needed) |
 | `client.js` | A terminal client that mirrors the app's companion requests |
 | `server.test.mjs`, `client.test.mjs` | Automated test suites for `node --test` |
+| `ide/mcp-server.mjs` | MCP server for AI-assisted IDEs (VS Code, JetBrains) |
+| `ide/mcp-server.test.mjs` | Automated tests for the IDE integration (`node --test`) |
 | `StartWindows.cmd` | Double-click launcher for Windows |
 | `Start.sh` | Launcher for macOS and Linux |
 | `Agentaus.html` | Local copy of the Agentaus app |
@@ -72,7 +74,38 @@ node server.mjs --origin https://YOUR-USERNAME.github.io --root "C:\Users\YourNa
 - `--root <path>` — approve a folder. Repeat the flag to approve several.
 - `--port <port>` — local port (1024–65535). Default: 43127.
 - `--state-dir <dir>` — private local backup directory.
+- `--allow-search` — enable live web search (`/v1/search`, the `search` client
+  command and the `agentaus_search` IDE tool) for this run.
+- `--search-url <url>` — search backend. An http(s) URL whose JSON response
+  lists results as `{title, url, snippet}` (a SearXNG instance such as
+  `http://127.0.0.1:8888/search?format=json` works). Required when
+  `--allow-search` is used.
 - `--help` — list all options.
+
+
+## Live web search
+
+The companion can proxy web searches to an http(s) backend you point it at and
+return the snippets, so the terminal client and IDE tools can search live
+without sending your prompts to a third party or fetching any pages.
+
+- Search is off by default. Start the companion with `--allow-search` **and**
+  `--search-url <url>`; `--allow-search` without `--search-url` is a startup
+  error.
+- Results are raw snippets only — the companion never fetches the pages it
+  finds. It returns at most **10 results** and a hard-capped payload (roughly
+  64 KiB), with `truncated`/`skippedCount` set when the backend returned more.
+- Each result carries `title`, `url` and `snippet`; the backend's field aliases
+  (`link`/`href` for the URL, `name` for the title, `content`/`description`/
+  `text` for the snippet) are accepted.
+- A search query is required and capped at 4096 characters; anything else is a
+  `400 BadRequestError`. A backend that is unreachable, errors, returns
+  non-JSON or an oversized body becomes a `502 BadGatewayError`; one that does
+  not answer within 15 seconds becomes a `504 GatewayTimeoutError`.
+- When search is not enabled, `/v1/search` and the tools answering on it are
+  refused with `403 NotAllowedError`.
+- The website's own Web search toggle is a separate cloud feature and is
+  unchanged by this companion.
 
 ## Review, backups and Undo
 
@@ -98,6 +131,64 @@ provide shell execution. Avoid editing the same file in another program while
 applying a change: portable filesystem checks cannot prevent every
 external-editor race at the final replacement step.
 
+## IDE integration (VS Code and JetBrains)
+
+An MCP server (`ide/mcp-server.mjs`) lets an AI-assisted IDE read and edit files
+in folders you approve. The IDE starts it as a stdio MCP server; the companion
+runs inside that process on a private local port and a new pairing token is
+generated for the session, so no token needs to be copied. The tools mirror
+the app's companion operations:
+
+- `agentaus_health` — describe the companion and list approved folders as root
+  ids. Call this first.
+- `agentaus_list`, `agentaus_stat`, `agentaus_read` — browse folders and read
+  files. `agentaus_read` returns valid UTF-8 as text and everything else as
+  base64.
+- `agentaus_write` — write a file. Pass the `sha256` from the last read as
+  `expectedSha256`; a write with a stale hash is refused as a version conflict,
+  so the file is read again first.
+- `agentaus_backups`, `agentaus_undo` — list and restore saved previous bytes.
+- `agentaus_search` — live web search through the companion, when it is started
+  with `--allow-search` and `--search-url`. Refused with `NotAllowedError`
+  when search is not enabled.
+
+Requires Node.js 22 or newer. Behaviour matches the browser companion: the
+same approved-folder rules, 20 MiB file limit, version checks and local
+backups.
+
+### VS Code (GitHub Copilot)
+
+Save this as `.mcp.json` at the workspace root (or as
+`~/.copilot/mcp-config.json` to apply to every workspace):
+
+```json
+{
+  "mcpServers": {
+    "agentaus": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "C:\\absolute\\path\\to\\companion\\ide\\mcp-server.mjs",
+        "--root",
+        "C:\\absolute\\path\\to\\approved\\folder"
+      ]
+    }
+  }
+}
+```
+
+Use absolute paths — this format does not expand `${workspaceFolder}`. Repeat
+`--root` to approve more than one folder.
+
+### JetBrains AI Assistant
+
+Open **Settings → Tools → AI Assistant → Model Context Protocol (MCP)**, add a
+new server and paste the same `mcpServers` JSON. Use absolute paths there too:
+JetBrains documents no variable expansion for MCP configuration, so
+`${workspaceFolder}` is not guaranteed to be replaced.
+
+Other AI-assisted IDEs that support stdio MCP servers can run the same file.
+
 ## Development and checks
 
 Run these commands from this folder:
@@ -105,12 +196,15 @@ Run these commands from this folder:
 ```sh
 node --check server.mjs
 node --check client.js
-node --test server.test.mjs client.test.mjs
+node --check ide/mcp-server.mjs
+node --test server.test.mjs client.test.mjs ide/mcp-server.test.mjs
 ```
 
 Automated checks have exercised companion HTTP operations, authorization and
 path boundaries, backups and Undo, actual file creation/editing, document
-package compatibility, browser interactions and key/token handling. Provider
+package compatibility, browser interactions and key/token handling. The IDE
+integration tests drive the MCP handshake, tool listing, version-checked
+writes and Undo through a real private companion. Provider
 calls in app tests were mocked; they do not establish live account access.
 The companion has been tested on Windows only; the macOS/Linux launcher
 (`Start.sh`) has not been exercised.
